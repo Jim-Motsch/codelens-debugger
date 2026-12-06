@@ -5,19 +5,26 @@ const supabaseKey = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZS
 
 export const supabase = createClient(supabaseUrl, supabaseKey)
 
-export async function checkSubscription(email) {
-  console.log('Checking sub for:', email)
+// Returns headers carrying the signed-in user's access token, which the
+// backend verifies before running paid features like AI chat.
+export async function authHeaders() {
+  const { data: { session } } = await supabase.auth.getSession()
+  const headers = { 'Content-Type': 'application/json' }
+  if (session?.access_token) headers.Authorization = `Bearer ${session.access_token}`
+  return headers
+}
+
+export async function checkSubscription() {
   try {
     const res = await fetch('https://codelens-debugger.onrender.com/api/check-subscription', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ email })
+      headers: await authHeaders(),
+      body: JSON.stringify({})
     })
+    if (!res.ok) return false
     const data = await res.json()
-    console.log('Sub result:', data)
     return data.pro
   } catch (e) {
-    console.log('Sub error:', e)
     return false
   }
 }

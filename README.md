@@ -82,6 +82,22 @@ App opens on `http://localhost:5173`
 | GET | `/api/history` | Get analysis history |
 | GET | `/api/languages` | List supported languages |
 | GET | `/api/health` | Health check |
+| POST | `/api/chat` | AI chat. Needs `Authorization: Bearer <Supabase access token>`; daily limit enforced on the server |
+| GET | `/api/chat/usage` | Today's chat usage for the signed-in user (auth required) |
+| POST | `/api/check-subscription` | Pro status for the signed-in user (auth required) |
+
+### Backend environment variables
+
+| Variable | Purpose |
+|----------|---------|
+| `ANTHROPIC_API_KEY` | Claude API key |
+| `SUPABASE_URL` | Supabase project URL |
+| `SUPABASE_SERVICE_KEY` | Supabase service role key (server only, never in the frontend) |
+| `LEMON_SQUEEZY_SECRET` | Webhook signing secret; webhooks are rejected if unset |
+| `ALLOWED_ORIGINS` | Optional, comma-separated frontend origins for CORS |
+| `FREE_CHAT_LIMIT` / `PRO_CHAT_LIMIT` | Optional daily message limits (defaults 3 and 200) |
+
+Before deploying, run `backend/supabase/chat_usage.sql` once in the Supabase SQL Editor.
 
 ## Key Concepts Demonstrated
 
