@@ -1,9 +1,8 @@
 import { useState, useEffect, useRef } from "react";
-import { supabase, checkSubscription } from "./supabase";
+import { supabase, checkSubscription, authHeaders } from "./supabase";
 
 const API = "https://codelens-debugger.onrender.com/api";
 const CHECKOUT_URL = "https://codelensai.lemonsqueezy.com/checkout/buy/ce4a0d77-c2ef-4bf3-8ecf-ce76664c2667";
-const FREE_CHAT_LIMIT = 3;
 
 const LANGUAGES = [
   { id: "python", name: "Python", icon: "🐍" },
@@ -210,7 +209,8 @@ export default function CodeLens() {
   const [chatLoading, setChatLoading] = useState(false);
   const [rightTab, setRightTab] = useState("results");
   const [showUpgrade, setShowUpgrade] = useState(false);
-  const [chatCount, setChatCount] = useState(0);
+  // Chat usage comes from the server, which enforces the limit
+  const [chatUsage, setChatUsage] = useState({ used: 0, limit: 3, pro: false });
   const textareaRef = useRef(null);
   const lineNumbersRef = useRef(null);
   const chatBottomRef = useRef(null);
@@ -229,10 +229,8 @@ export default function CodeLens() {
   useEffect(() => {
     if (user) {
       fetchHistory();
-      checkSubscription(user.email).then(pro => {
-        setIsPro(pro);
-        if (pro) setChatCount(0);
-      });
+      checkSubscription().then(pro => setIsPro(pro));
+      fetchChatUsage();
     }
   }, [user]);
 
@@ -245,6 +243,17 @@ export default function CodeLens() {
       const res = await fetch(`${API}/history`);
       const data = await res.json();
       setHistory(data);
+    } catch (e) {}
+  }
+
+  async function fetchChatUsage() {
+    try {
+      const res = await fetch(`${API}/chat/usage`, { headers: await authHeaders() });
+      if (res.ok) {
+        const data = await res.json();
+        setChatUsage(data);
+        setIsPro(data.pro);
+      }
     } catch (e) {}
   }
 
@@ -268,8 +277,8 @@ export default function CodeLens() {
     const msg = messageText || chatInput.trim();
     if (!msg || chatLoading || !results || results.error) return;
 
-    // Only enforce limit for non-pro users
-    if (!isPro && chatCount >= FREE_CHAT_LIMIT) {
+    // The server enforces the real limit; this just avoids a wasted request
+    if (!isPro && chatUsage.used >= chatUsage.limit) {
       setShowUpgrade(true);
       return;
     }
@@ -278,31 +287,33 @@ export default function CodeLens() {
     setChatMessages(updatedMessages);
     setChatInput("");
     setChatLoading(true);
-    const newCount = chatCount + 1;
-    if (!isPro) setChatCount(newCount);
-
+    let usage = null;
     try {
-      const res = await fetch(`${API}/chat`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ code, language, issues: results?.issues || [], messages: chatMessages, message: msg }) });
+      const res = await fetch(`${API}/chat`, { method: "POST", headers: await authHeaders(), body: JSON.stringify({ code, language, issues: results?.issues || [], messages: chatMessages, message: msg }) });
       const data = await res.json();
-      setChatMessages(prev => [...prev, { role: "assistant", content: data.error ? `Error: ${data.error}` : data.reply }]);
+      if (data.chat) { usage = data.chat; setChatUsage(data.chat); setIsPro(data.chat.pro); }
+      let content = data.error ? `Error: ${data.error}` : data.reply;
+      if (res.status === 401) content = "Your session expired. Please sign in again.";
+      if (data.limit_reached) content = usage?.pro ? "You've reached today's message limit. It resets at midnight UTC." : "You've used all your free messages for today. Upgrade to Pro for more.";
+      setChatMessages(prev => [...prev, { role: "assistant", content }]);
     } catch (e) {
       setChatMessages(prev => [...prev, { role: "assistant", content: "Failed to reach the server." }]);
     }
     setChatLoading(false);
 
     // Only show upgrade modal for non-pro users
-    if (!isPro && newCount >= FREE_CHAT_LIMIT) {
+    if (usage && !usage.pro && usage.used >= usage.limit) {
       setTimeout(() => setShowUpgrade(true), 1500);
     }
   }
 
   function handleLanguageChange(lang) { setLanguage(lang); setCode(SAMPLE_CODE[lang] || ""); setResults(null); setChatMessages([]); }
   function syncScroll() { if (lineNumbersRef.current && textareaRef.current) lineNumbersRef.current.scrollTop = textareaRef.current.scrollTop; }
-  async function handleSignOut() { await supabase.auth.signOut(); setUser(null); setIsPro(false); setChatCount(0); }
+  async function handleSignOut() { await supabase.auth.signOut(); setUser(null); setIsPro(false); setChatUsage({ used: 0, limit: 3, pro: false }); }
 
   // Only limit free users
-  const atLimit = !isPro && chatCount >= FREE_CHAT_LIMIT;
-  const remainingChats = isPro ? null : FREE_CHAT_LIMIT - chatCount;
+  const atLimit = !isPro && chatUsage.used >= chatUsage.limit;
+  const remainingChats = isPro ? null : Math.max(chatUsage.limit - chatUsage.used, 0);
 
   if (authLoading) return <div style={{ minHeight: "100vh", backgroundColor: "#0a0e17", display: "flex", alignItems: "center", justifyContent: "center" }}><p style={{ color: "#64748b", fontFamily: "monospace" }}>Loading...</p></div>;
   if (!user) return <AuthScreen onAuth={setUser} />;
@@ -442,7 +453,7 @@ export default function CodeLens() {
               <div style={s.chatPanel}>
                 {!isPro && remainingChats !== null && remainingChats >= 0 && (
                   <div style={s.chatLimitBar}>
-                    <span style={s.chatLimitText}>{remainingChats} free message{remainingChats !== 1 ? "s" : ""} remaining</span>
+                    <span style={s.chatLimitText}>{remainingChats} free message{remainingChats !== 1 ? "s" : ""} left today</span>
                     <button onClick={() => window.open(CHECKOUT_URL, "_blank")} style={s.chatLimitUpgrade}>Upgrade for unlimited</button>
                   </div>
                 )}

@@ -15,17 +15,34 @@ Analysis methods:
   - AI-powered deep analysis + chat (Anthropic API)
 """
 
-from flask import Flask, request, jsonify
+from flask import Flask, request, jsonify, g
 from flask_cors import CORS
 import ast
 import re
 import traceback
 import json
-from datetime import datetime
+import hmac
+import hashlib
+from datetime import datetime, timezone
+from functools import wraps
 import anthropic
 
 app = Flask(__name__)
-CORS(app)
+
+# Restrict browser origins if ALLOWED_ORIGINS is set (comma-separated),
+# e.g. "https://codelens.vercel.app". CORS only limits browsers, so the
+# real protection for paid endpoints is the auth check below.
+_allowed_origins = [o.strip() for o in os.environ.get('ALLOWED_ORIGINS', '').split(',') if o.strip()]
+CORS(app, origins=_allowed_origins or '*')
+
+# Usage limits for the AI chat (per user, per UTC day)
+FREE_CHAT_LIMIT = int(os.environ.get('FREE_CHAT_LIMIT', '3'))
+PRO_CHAT_LIMIT = int(os.environ.get('PRO_CHAT_LIMIT', '200'))
+
+# Request size limits for the AI chat, so one request can't burn lots of tokens
+MAX_CODE_CHARS = 20000
+MAX_MESSAGE_CHARS = 4000
+MAX_HISTORY_MESSAGES = 20
 
 # Anthropic client
 ai_client = anthropic.Anthropic()
@@ -505,6 +522,110 @@ def analyze_code(code, language=None):
 
 
 # ============================================================================
+# Supabase auth + usage limits
+# ============================================================================
+
+_supabase_client = None
+
+
+def get_supabase():
+    """Return a Supabase client using the service role key (server only)."""
+    global _supabase_client
+    if _supabase_client is None:
+        from supabase import create_client
+        url = os.environ.get('SUPABASE_URL')
+        key = os.environ.get('SUPABASE_SERVICE_KEY')
+        if not url or not key:
+            raise RuntimeError('SUPABASE_URL and SUPABASE_SERVICE_KEY must be set')
+        _supabase_client = create_client(url, key)
+    return _supabase_client
+
+
+def get_verified_user():
+    """Validate the Supabase access token from the Authorization header.
+
+    Supabase checks the JWT signature and expiry, so a forged or expired
+    token is rejected. Returns the user object, or None.
+    """
+    auth_header = request.headers.get('Authorization', '')
+    if not auth_header.startswith('Bearer '):
+        return None
+    token = auth_header[len('Bearer '):].strip()
+    if not token:
+        return None
+    try:
+        res = get_supabase().auth.get_user(token)
+        return res.user if res and res.user else None
+    except Exception:
+        return None
+
+
+def require_user(f):
+    """Route decorator: reject requests without a valid Supabase session."""
+    @wraps(f)
+    def wrapper(*args, **kwargs):
+        user = get_verified_user()
+        if user is None:
+            return jsonify({'error': 'Authentication required'}), 401
+        g.user = user
+        return f(*args, **kwargs)
+    return wrapper
+
+
+def is_pro(email):
+    if not email:
+        return False
+    result = (get_supabase().table('subscriptions')
+              .select('status').eq('email', email).eq('status', 'active').execute())
+    return len(result.data) > 0
+
+
+def consume_chat_credit(user_id, limit):
+    """Atomically count one chat message for today.
+
+    Returns the new count for today, or None if the user is already at the
+    limit. Uses the increment_chat_usage SQL function (see
+    backend/supabase/chat_usage.sql) so parallel requests can't exceed it.
+    """
+    today = datetime.now(timezone.utc).date().isoformat()
+    res = get_supabase().rpc('increment_chat_usage', {
+        'p_user_id': user_id, 'p_day': today, 'p_limit': limit,
+    }).execute()
+    count = res.data
+    if isinstance(count, list):
+        count = count[0] if count else None
+    if count is None or count < 0:
+        return None
+    return count
+
+
+def release_chat_credit(user_id):
+    """Give a credit back when the AI call itself failed."""
+    today = datetime.now(timezone.utc).date().isoformat()
+    try:
+        get_supabase().rpc('decrement_chat_usage', {
+            'p_user_id': user_id, 'p_day': today,
+        }).execute()
+    except Exception as e:
+        print(f"Usage refund error: {e}")
+
+
+def clean_history(history):
+    """Keep only well-formed user/assistant text turns, most recent first."""
+    if not isinstance(history, list):
+        return []
+    cleaned = []
+    for m in history[-MAX_HISTORY_MESSAGES:]:
+        if (isinstance(m, dict) and m.get('role') in ('user', 'assistant')
+                and isinstance(m.get('content'), str) and m['content'].strip()):
+            cleaned.append({'role': m['role'], 'content': m['content'][:MAX_MESSAGE_CHARS]})
+    # The API requires the first message to be from the user
+    while cleaned and cleaned[0]['role'] != 'user':
+        cleaned.pop(0)
+    return cleaned
+
+
+# ============================================================================
 # AI Chat Helper
 # ============================================================================
 
@@ -567,9 +688,13 @@ def api_analyze():
 
 
 @app.route('/api/chat', methods=['POST'])
+@require_user
 def api_chat():
     """
-    AI chat endpoint. Accepts:
+    AI chat endpoint. Requires a Supabase access token:
+      Authorization: Bearer <access_token>
+
+    Accepts:
       - code: the current code in the editor
       - language: detected/selected language
       - issues: list of static analysis issues already found
@@ -578,24 +703,54 @@ def api_chat():
 
     Returns:
       - reply: AI response string
+      - usage: token counts
+      - chat: { used, limit, pro } for today
     """
-    data = request.json
+    data = request.get_json(silent=True)
     if not data:
         return jsonify({'error': 'No data provided'}), 400
 
     code = data.get('code', '')
     language = data.get('language', 'python')
     issues = data.get('issues', [])
-    history = data.get('messages', [])  # prior conversation turns
-    user_message = data.get('message', '').strip()
+    history = clean_history(data.get('messages', []))
+    user_message = (data.get('message') or '').strip()
 
+    if not isinstance(code, str) or not isinstance(user_message, str):
+        return jsonify({'error': 'Invalid request'}), 400
     if not user_message:
         return jsonify({'error': 'No message provided'}), 400
-
     if not code:
         return jsonify({'error': 'No code provided'}), 400
+    if len(code) > MAX_CODE_CHARS:
+        return jsonify({'error': f'Code is too long (max {MAX_CODE_CHARS} characters)'}), 413
+    if len(user_message) > MAX_MESSAGE_CHARS:
+        return jsonify({'error': f'Message is too long (max {MAX_MESSAGE_CHARS} characters)'}), 413
+    if language not in ('python', 'javascript', 'java', 'cpp'):
+        language = 'python'
+    if not isinstance(issues, list):
+        issues = []
+    issues = [i for i in issues[:20] if isinstance(i, dict)
+              and isinstance(i.get('line'), int) and isinstance(i.get('severity'), str)
+              and isinstance(i.get('message'), str)]
 
-    # Build messages array: history + new user message
+    # Enforce the plan limit on the server
+    user = g.user
+    try:
+        pro = is_pro(user.email)
+        limit = PRO_CHAT_LIMIT if pro else FREE_CHAT_LIMIT
+        used = consume_chat_credit(user.id, limit)
+    except Exception as e:
+        print(f"Usage check error: {e}")
+        return jsonify({'error': 'Could not verify your plan. Please try again.'}), 503
+
+    if used is None:
+        return jsonify({
+            'error': 'Daily chat limit reached',
+            'limit_reached': True,
+            'chat': {'used': limit, 'limit': limit, 'pro': pro},
+        }), 429
+
     messages = history + [{"role": "user", "content": user_message}]
 
     try:
@@ -613,13 +768,36 @@ def api_chat():
             'usage': {
                 'input_tokens': response.usage.input_tokens,
                 'output_tokens': response.usage.output_tokens,
-            }
+            },
+            'chat': {'used': used, 'limit': limit, 'pro': pro},
         })
 
     except anthropic.APIError as e:
-        return jsonify({'error': f'AI service error: {str(e)}'}), 500
+        print(f"Anthropic API error: {e}")
+        release_chat_credit(user.id)
+        return jsonify({'error': 'AI service error. Please try again.'}), 502
     except Exception as e:
-        return jsonify({'error': f'Unexpected error: {str(e)}'}), 500
+        print(f"Chat error: {e}")
+        release_chat_credit(user.id)
+        return jsonify({'error': 'Unexpected error. Please try again.'}), 500
+
+
+@app.route('/api/chat/usage', methods=['GET'])
+@require_user
+def api_chat_usage():
+    """Return today's chat usage for the signed-in user."""
+    user = g.user
+    try:
+        pro = is_pro(user.email)
+        today = datetime.now(timezone.utc).date().isoformat()
+        res = (get_supabase().table('chat_usage').select('count')
+               .eq('user_id', user.id).eq('day', today).execute())
+        used = res.data[0]['count'] if res.data else 0
+    except Exception as e:
+        print(f"Usage lookup error: {e}")
+        return jsonify({'error': 'Could not load usage'}), 503
+    limit = PRO_CHAT_LIMIT if pro else FREE_CHAT_LIMIT
+    return jsonify({'used': used, 'limit': limit, 'pro': pro})
 
 
 @app.route('/api/history', methods=['GET'])
@@ -648,19 +826,21 @@ def webhook():
     """Handle Lemon Squeezy webhook for subscription events."""
     # Verify webhook signature
     secret = os.environ.get('LEMON_SQUEEZY_SECRET', '')
+    if not secret:
+        # Without a secret anyone could compute a valid signature
+        print("LEMON_SQUEEZY_SECRET is not set; rejecting webhook")
+        return jsonify({'error': 'Webhook not configured'}), 503
     signature = request.headers.get('X-Signature', '')
-    
+
     raw_body = request.get_data()
-    
-    import hmac
-    import hashlib
+
     expected = hmac.new(
         secret.encode('utf-8'),
         raw_body,
         hashlib.sha256
     ).hexdigest()
     
-    if signature != expected:
+    if not hmac.compare_digest(signature, expected):
         return jsonify({'error': 'Invalid signature'}), 401
 
     data = request.json
@@ -677,11 +857,7 @@ def webhook():
 
         if email and status == 'active':
             try:
-                from supabase import create_client
-                sb = create_client(
-                    os.environ.get('SUPABASE_URL'),
-                    os.environ.get('SUPABASE_SERVICE_KEY')
-                )
+                sb = get_supabase()
                 existing = sb.table('subscriptions').select('id').eq('email', email).execute()
                 if existing.data:
                     sb.table('subscriptions').update({'status': status, 'lemon_squeezy_id': lemon_id}).eq('email', email).execute()
@@ -691,23 +867,22 @@ def webhook():
                 print(f"Supabase error: {e}")
 
     return jsonify({'success': True})
+
+
 @app.route('/api/check-subscription', methods=['POST'])
+@require_user
 def check_subscription():
-    data = request.json
-    email = data.get('email', '')
-    if not email:
-        return jsonify({'pro': False})
-    
+    """Report whether the signed-in user has an active Pro subscription.
+
+    Uses the email from the verified token, not one sent in the body, so
+    callers can't look up other people's subscription status.
+    """
     try:
-        from supabase import create_client
-        sb = create_client(
-            os.environ.get('SUPABASE_URL'),
-            os.environ.get('SUPABASE_SERVICE_KEY')
-        )
-        result = sb.table('subscriptions').select('status').eq('email', email).eq('status', 'active').execute()
-        return jsonify({'pro': len(result.data) > 0})
+        return jsonify({'pro': is_pro(g.user.email)})
     except Exception as e:
         print(f"Subscription check error: {e}")
         return jsonify({'pro': False})
+
+
 if __name__ == '__main__':
-    app.run(debug=True, port=5000)
+    app.run(debug=os.environ.get('FLASK_DEBUG') == '1', port=5000)
